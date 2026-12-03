@@ -1,10 +1,11 @@
 # LoRa Scanner for CardputerZero
 
-A **receive-only** LoRa scanner and packet decoder for the M5Stack CardputerZero with the **Cap LoRa-1262**. It shows what's on the air in the US 902–928 MHz band, decodes Meshtastic and LoRaWAN packets, and, using the Cap's GPS, maps where you heard them.
+A **receive-only** LoRa scanner and packet decoder for the M5Stack CardputerZero with the **Cap LoRa-1262**. It shows what's on the air in the EU 863–870 MHz band, decodes Meshtastic, MeshCore (Netherlands preset) and LoRaWAN packets, and, using the Cap's GPS, maps where you heard them.
 
-![Finder](screenshots/page3.png) ![LoRaWAN](screenshots/page4.png)
-![Packets](screenshots/page5.png) ![Map](screenshots/page6.png)
 ![Spectrum](screenshots/page1.png) ![Waterfall](screenshots/page2.png)
+![Finder](screenshots/page3.png) ![MeshCore](screenshots/page4.png)
+![LoRaWAN](screenshots/page5.png) ![Packets](screenshots/page6.png)
+![Map](screenshots/page7.png)
 
 **It never transmits.** The radio driver has no transmit command, so it's safe to leave running anywhere.
 
@@ -12,12 +13,13 @@ A **receive-only** LoRa scanner and packet decoder for the M5Stack CardputerZero
 
 | # | Page | What it does |
 |---|---|---|
-| 1 | Spectrum | Signal level across 902–928 MHz (~1.5 s per sweep), max-hold, and markers at each Meshtastic preset's frequency |
+| 1 | Spectrum | Signal level across 863–870 MHz, max-hold, Meshtastic (purple) and MeshCore (orange) markers |
 | 2 | Waterfall | The last couple of minutes of sweeps, newest at the top |
-| 3 | Finder | Listens on each Meshtastic preset in turn and decodes the **public default channel**: text messages, node names and hardware, battery and weather telemetry, shared positions (rounded), traceroutes |
-| 4 | LoRaWAN | Hops the US915 channels of a sub-band at SF7–SF10 (or the gateway downlink channels) and decodes **LoRaWAN headers**: device address, network (The Things Network, Helium…), frame counter, port and flags, and **join requests** with the device's EUI and maker |
-| 5 | Packets | Everything heard, newest first. **Enter** shows every decoded field plus a hex dump. **T** filters Meshtastic / LoRaWAN |
-| 6 | Map | **Coverage map:** each packet is a dot where you were when you heard it, colored by signal strength, with your path in grey. **K** saves a Google Earth (KML) file |
+| 3 | Finder | Listens on each Meshtastic EU_868 preset in turn and decodes the **public default channel**: text messages, node names and hardware, battery and weather telemetry, shared positions (rounded), traceroutes |
+| 4 | MeshCore | Listens on the **Netherlands** preset (869.618 MHz, BW 62.5, SF7) and decodes **adverts** (name, type, position) and **Public / #hashtag group text** |
+| 5 | LoRaWAN | Hops the EU868 channels (TTN / Helium) at SF7–SF12 (or RX1 / RX2 gateway downlinks) and decodes **LoRaWAN headers**: device address, network, frame counter, port and flags, and **join requests** with the device's EUI and maker |
+| 6 | Packets | Everything heard, newest first. **Enter** shows every decoded field plus a hex dump. **T** filters Meshtastic / MeshCore / LoRaWAN |
+| 7 | Map | **Coverage map:** each packet is a dot where you were when you heard it, colored by signal strength, with your path in grey. **K** saves a Google Earth (KML) file |
 
 ## Keys
 
@@ -25,31 +27,34 @@ The arrows printed on the Cardputer's keys work as arrows: **F** ▲, **X** ▼,
 
 | Key | Action |
 |---|---|
-| ◀ ▶ (the Z / C keys), Tab, or 1–6 | Change page |
+| ◀ ▶ (the Z / C keys), Tab, or 1–7 | Change page |
 | ▲ ▼ (the F / X keys) | Select (preset, channel, packet) or scroll |
 | Enter | Finder / LoRaWAN: lock onto the selected preset or channel. Packets: open details |
 | + / − | Time spent on each preset / channel |
 | S | LoRaWAN: listen on one spreading factor (or all) |
-| B | LoRaWAN: change sub-band (2 is the one The Things Network and Helium use in the US) |
-| D | LoRaWAN: switch between device uplinks and gateway downlinks |
-| T | Packets: show all / Meshtastic / LoRaWAN |
+| B | LoRaWAN: toggle core channels (868.1 / 868.3 / 868.5) vs all 8 TTN / Helium channels |
+| D | LoRaWAN: switch between device uplinks and gateway downlinks (RX1 + RX2) |
+| T | Packets: show all / Meshtastic / MeshCore / LoRaWAN |
 | K | Map: save a KML file to `~/LoRaScan/` |
 | ESC or Q | Quit (or close the packet details) |
 
-The Packets and Map pages keep listening with whichever you used last, the Finder or the LoRaWAN page.
+The Packets and Map pages keep listening with whichever you used last (Finder, MeshCore or LoRaWAN).
 
 ## What you can and can't see
 
 - **Meshtastic:** packets on a preset's default public channel use a key everyone knows, so they're decoded just as any Meshtastic node would show them. **Private channels and direct messages stay encrypted.** The app shows only who sent them and to whom.
+- **MeshCore:** node **adverts** are signed but not encrypted (name, type, optional position). **Public** and known **#hashtag** group messages are decrypted with the well-known / name-derived keys. **Private DMs and private channels stay encrypted** (end-to-end / shared secret).
 - **LoRaWAN:** the headers are readable: device address, network, frame counter, port and the device EUI in join requests. **The data inside is encrypted** with keys only the device's owner has.
-- **Coverage:** your own position is only stored on the device, in `~/LoRaScan/packets.csv` and the KML files you save. Positions other Meshtastic users share are shown rounded to about 1 km.
+- **Coverage:** your own position is only stored on the device, in `~/LoRaScan/packets.csv` and the KML files you save. Positions other Meshtastic/MeshCore users share are shown rounded.
 
 ## Tips
 
-- **LoRaWAN is usually the busiest.** Smart meters, parking and farm sensors and Helium/TTN trackers report every few minutes in most towns. Start on the LoRaWAN page with sub-band 2.
-- **Gateway downlinks** (D) are transmitted at higher power and can be heard from far away, but they sit at 923–928 MHz, above the Cap's rated 923 MHz, so expect weaker reception there.
-- **Meshtastic nodes are quiet.** Give the Finder 30+ minutes, or lock onto LongFast and leave it running.
-- **Coverage mapping:** start on the page you want (Finder or LoRaWAN), then switch to Map and go for a drive or walk. A KML file is also saved automatically when you quit.
+- **LoRaWAN is usually the busiest.** Smart meters, parking and farm sensors and Helium/TTN trackers report every few minutes in most towns. Start on the LoRaWAN page (all 8 channels, or **B** for the core three).
+- **MeshCore in NL** is lively around towns with repeaters. Open page 4 and leave it on the Netherlands preset; adverts show who’s nearby.
+- **Gateway downlinks** (D) use RX1 on the same frequencies as uplinks, plus RX2 at 869.525 MHz (SF9). They are often stronger than uplinks.
+- **Channels 867.1–867.9** sit slightly below the Cap's rated 868 MHz, so expect weaker reception there; 868.1 / 868.3 / 868.5 are fully in-spec.
+- **Meshtastic nodes are quiet.** Give the Finder 30+ minutes, or lock onto LongFast (869.525 MHz) and leave it running.
+- **Coverage mapping:** start on the page you want (Finder, MeshCore or LoRaWAN), then switch to Map and go for a drive or walk. A KML file is also saved automatically when you quit.
 
 ## Files
 
@@ -76,8 +81,9 @@ The reboot applies the permissions it needs: group membership for SPI, GPIO, I²
 ## Technical notes
 
 - SX1262 on `/dev/spidev0.1`, BUSY GPIO 22, RESET GPIO 26 (gpiochip0), 3.0 V TCXO on DIO3, DIO2 as RF switch. The antenna switch is PI4IOE5V6408 P0 at I²C bus 1, address 0x43, and the Cap's 5 V rail is `ext_5v_out`. GPS NMEA comes in on `/dev/ttyS0` at 115200 baud.
-- **Meshtastic:** sync word 0x2B, 16-symbol preamble, preset frequencies from Meshtastic's slot formula (djb2 hash of the preset name). Decryption is AES-128-CTR with the default key, using a nonce of packet id (64-bit LE) + sender (32-bit LE) + zeros. AES is implemented in the app itself (checked against the FIPS-197 test vector), so no extra packages are needed.
-- **LoRaWAN:** sync word 0x34, 8-symbol preamble. Uplinks: 902.3 + 0.2·n MHz (125 kHz, SF7–10) plus one 500 kHz channel per sub-band. Downlinks: 923.3 + 0.6·n MHz (500 kHz, SF7–12, inverted IQ, no CRC). The network comes from the NetID encoded in the device address.
+- **Meshtastic:** sync word 0x2B, 16-symbol preamble, EU_868 region (869.40–869.65 MHz). Preset frequencies from Meshtastic's slot formula (djb2 hash of the preset name); 250 kHz presets share 869.525 MHz. Turbo (500 kHz) presets are omitted (not permitted in EU_868). Decryption is AES-128-CTR with the default key.
+- **MeshCore:** sync word 0x12, 16-symbol preamble, Netherlands preset 869.618 MHz / BW 62.5 / SF7 / CR5. Packet format per MeshCore docs. Group channels use AES-128-ECB + HMAC-SHA256 (2-byte MAC); Public PSK `8b3387e9…` and `#tag` = SHA-256("#tag")[:16]. Direct messages need ECDH and stay encrypted here.
+- **LoRaWAN:** sync word 0x34, 8-symbol preamble. EU868 uplinks: 868.1 / 868.3 / 868.5 plus 867.1–867.9 (125 kHz, SF7–12). Downlinks: RX1 on the same frequencies (inverted IQ, no CRC) and RX2 at 869.525 MHz SF9. The network comes from the NetID encoded in the device address.
 - Pure Python, with no packages beyond Pillow and NumPy.
 
 License: MIT.

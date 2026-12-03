@@ -5,22 +5,24 @@ Never transmits. Drives the Cap's SX1262 directly (spidev + GPIO character
 device ioctls, no extra packages).
 
 Pages
-  1 Spectrum   live signal level across the US 902-928 MHz band
+  1 Spectrum   live signal level across the EU 863-870 MHz band
   2 Waterfall  the last ~2 minutes of sweeps, newest at the top
-  3 Finder     listens on each Meshtastic preset's default frequency; decodes
+  3 Finder     listens on each Meshtastic EU_868 preset frequency; decodes
                public default-channel packets (text, node info, telemetry...)
-  4 LoRaWAN    hops the US915 channels of a sub-band (uplinks) or the gateway
-               downlink channels and decodes LoRaWAN headers (device address,
+  4 MeshCore   listens on the Netherlands preset (869.618 MHz); decodes
+               adverts and public / hashtag group messages
+  5 LoRaWAN    hops the EU868 channels (TTN / Helium uplinks) or RX1/RX2
+               downlinks and decodes LoRaWAN headers (device address,
                network, frame counter, join requests)
-  5 Packets    every packet heard, decoded; Enter shows all fields + hex
-  6 Map        coverage map: packets heard plotted where you were (Cap GPS),
+  6 Packets    every packet heard, decoded; Enter shows all fields + hex
+  7 Map        coverage map: packets heard plotted where you were (Cap GPS),
                exported as a Google Earth KML file
 
 Keys (the Cardputer's arrow keys: F up, X down, Z left, C right)
-  Z / C, Tab, 1-6   change page      ESC / Q   quit
+  Z / C, Tab, 1-7   change page      ESC / Q   quit
   Finder: F / X select preset, Enter lock, + / - dwell time
   LoRaWAN: F / X select channel, Enter lock, S spreading factor,
-           B sub-band, D uplinks / downlinks, + / - dwell
+           B core/all channels, D uplinks / downlinks, + / - dwell
   Packets: F / X select, Enter details, T filter
   Map: K save KML        Spectrum: M clear max-hold
 
@@ -30,6 +32,8 @@ Run with --preview out.png PAGE --mock to render without hardware.
 import ctypes
 import fcntl
 import glob
+import hashlib
+import hmac
 import math
 import mmap
 import os
@@ -52,7 +56,7 @@ try:
 except ImportError:
     HAS_NUMPY = False
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 APP = "pocket-lorascan"
 
 W, H = 320, 170
@@ -72,11 +76,16 @@ I2C_BUS = "/dev/i2c-1"
 PI4IO_ADDR = 0x43
 TCXO_VOLTAGE_CODE = 0x06      # 3.0 V
 
-# US band
-BAND_LO, BAND_HI = 902.0, 928.0
-CAP_MAX_MHZ = 923.0           # Cap LoRa-1262 rated 868-923 MHz
-SWEEP_STEP = 0.25             # MHz
-SWEEP_POINTS = int((BAND_HI - BAND_LO) / SWEEP_STEP)   # 104
+# EU SRD band (spectrum / waterfall). Cap LoRa-1262 is rated 868-923 MHz;
+# channels below 868 MHz are shown dimmed (may receive weakly).
+BAND_LO, BAND_HI = 863.0, 870.0
+CAP_MIN_MHZ = 868.0
+SWEEP_STEP = 0.1              # MHz
+SWEEP_POINTS = int((BAND_HI - BAND_LO) / SWEEP_STEP)   # 70
+
+# Meshtastic EU_868 region: 869.40-869.65 MHz (10% duty cycle, 27 dBm).
+# LongFast (and other 250 kHz presets) land on 869.525 MHz.
+MESH_LO, MESH_HI = 869.4, 869.65
 
 MESH_SYNC_WORD = 0x2B
 MESH_PREAMBLE = 16
@@ -85,16 +94,24 @@ MESH_PREAMBLE = 16
 DEFAULT_PSK = bytes([0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
                      0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69, 0x01])
 
-# name: (bandwidth kHz, spreading factor, coding rate 4/x) - from Meshtastic firmware MeshRadio.h
+# name: (bandwidth kHz, spreading factor, coding rate 4/x) - from Meshtastic firmware.
+# Turbo (500 kHz) presets are omitted: not permitted in EU_868.
 PRESETS = [
     ("LongFast", 250, 11, 5), ("MediumFast", 250, 9, 5), ("MediumSlow", 250, 10, 5),
     ("ShortFast", 250, 7, 5), ("ShortSlow", 250, 8, 5), ("LongMod", 125, 11, 8),
-    ("LongSlow", 125, 12, 8), ("LongTurbo", 500, 11, 8), ("ShortTurbo", 500, 7, 5),
-    ("MediumTurbo", 500, 9, 5),
+    ("LongSlow", 125, 12, 8),
 ]
 
-PAGES = ["Spectrum", "Waterfall", "Finder", "LoRaWAN", "Packets", "Map"]
-P_SPEC, P_WATER, P_FIND, P_LWAN, P_PKTS, P_MAP = range(6)
+PAGES = ["Spectrum", "Waterfall", "Finder", "MeshCore", "LoRaWAN", "Packets", "Map"]
+P_SPEC, P_WATER, P_FIND, P_MCORE, P_LWAN, P_PKTS, P_MAP = range(7)
+
+# MeshCore Netherlands preset (sync 0x12, 16-symbol preamble)
+MC_SYNC_WORD = 0x12
+MC_FREQ = 869.618
+MC_BW, MC_SF, MC_CR = 62.5, 7, 5
+MC_PREAMBLE = 16
+# Public group channel PSK (base64 izOH6cXN6mrJ5e26oRXNcg==)
+MC_PUBLIC_PSK = bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72")
 
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
@@ -105,10 +122,10 @@ KEY_M, KEY_N, KEY_Y = 50, 49, 21
 KEY_SEMICOLON, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_SPACE = 39, 51, 52, 53, 57
 KEY_KPMINUS, KEY_KPPLUS = 74, 78
 KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN = 103, 105, 106, 108
-KEY_5, KEY_6 = 6, 7
+KEY_5, KEY_6, KEY_7 = 6, 7, 8
 KEY_B, KEY_D, KEY_F, KEY_K, KEY_S = 48, 32, 33, 37, 31
 KEY_X, KEY_Z, KEY_C, KEY_T = 45, 44, 46, 20   # Cardputer arrows: F up, X down, Z left, C right
-NUM_KEYS = {KEY_1: 0, KEY_2: 1, KEY_3: 2, KEY_4: 3, KEY_5: 4, KEY_6: 5}
+NUM_KEYS = {KEY_1: 0, KEY_2: 1, KEY_3: 2, KEY_4: 3, KEY_5: 4, KEY_6: 5, KEY_7: 6}
 
 BG = (10, 12, 16)
 PANEL = (24, 28, 36)
@@ -133,7 +150,7 @@ def _stop(_s, _f):
 
 
 # --------------------------------------------------------------------------
-# Meshtastic channel math (verified: LongFast US -> 906.875, MediumFast -> 913.125)
+# Meshtastic channel math (EU_868: LongFast / MediumFast / … -> 869.525)
 # --------------------------------------------------------------------------
 def djb2(name):
     h = 5381
@@ -142,7 +159,7 @@ def djb2(name):
     return h
 
 
-def preset_frequency(name, bw_khz, lo=BAND_LO, hi=BAND_HI):
+def preset_frequency(name, bw_khz, lo=MESH_LO, hi=MESH_HI):
     width = bw_khz / 1000.0
     slots = int(round((hi - lo) / width))
     slot = djb2(name) % slots
@@ -179,12 +196,25 @@ def node_id(n):
 
 
 # --------------------------------------------------------------------------
-# Decoders: protobuf, AES-128-CTR (built in, no extra packages),
-# Meshtastic public channel, LoRaWAN headers
+# Decoders: protobuf, AES-128 (CTR + ECB), HMAC-SHA256,
+# Meshtastic / MeshCore public channels, LoRaWAN headers
 # --------------------------------------------------------------------------
 def _xtime(a):
     a <<= 1
     return (a ^ 0x11B) & 0xFF if a & 0x100 else a
+
+
+def _mul(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
 
 
 def _build_sbox():
@@ -208,10 +238,11 @@ def _build_sbox():
 
 
 SBOX = _build_sbox()
+INV_SBOX = bytes(SBOX.index(i) for i in range(256))
 
 
 class AES128:
-    """Encrypt-only AES-128 (all CTR mode needs)."""
+    """AES-128 encrypt + decrypt (CTR for Meshtastic, ECB for MeshCore)."""
 
     def __init__(self, key):
         rk = list(key)
@@ -242,6 +273,50 @@ class AES128:
             k = rk[16 * r:16 * r + 16]
             s = [s[i] ^ k[i] for i in range(16)]
         return bytes(s)
+
+    def decrypt_block(self, block):
+        rk = self.rk
+        s = [block[i] ^ rk[160 + i] for i in range(16)]
+        for r in range(9, -1, -1):
+            s = [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11],
+                 s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
+            s = [INV_SBOX[x] for x in s]
+            k = rk[16 * r:16 * r + 16]
+            s = [s[i] ^ k[i] for i in range(16)]
+            if r:
+                t = []
+                for c in range(0, 16, 4):
+                    a0, a1, a2, a3 = s[c:c + 4]
+                    t += [_mul(a0, 0x0e) ^ _mul(a1, 0x0b) ^ _mul(a2, 0x0d) ^ _mul(a3, 0x09),
+                          _mul(a0, 0x09) ^ _mul(a1, 0x0e) ^ _mul(a2, 0x0b) ^ _mul(a3, 0x0d),
+                          _mul(a0, 0x0d) ^ _mul(a1, 0x09) ^ _mul(a2, 0x0e) ^ _mul(a3, 0x0b),
+                          _mul(a0, 0x0b) ^ _mul(a1, 0x0d) ^ _mul(a2, 0x09) ^ _mul(a3, 0x0e)]
+                s = t
+        return bytes(s)
+
+
+def aes_ecb_encrypt(key, data):
+    aes = AES128(key)
+    if not data:
+        data = b"\x00" * 16
+    elif len(data) % 16:
+        data = data + b"\x00" * (16 - len(data) % 16)
+    return b"".join(aes.encrypt_block(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def aes_ecb_decrypt(key, data):
+    aes = AES128(key)
+    return b"".join(aes.decrypt_block(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def mc_mac_then_decrypt(secret32, blob):
+    """MeshCore encrypt-then-MAC: [2-byte MAC][AES-128-ECB ciphertext]."""
+    if len(blob) <= 2 or (len(blob) - 2) % 16:
+        return None
+    mac, ct = blob[:2], blob[2:]
+    if hmac.new(secret32, ct, hashlib.sha256).digest()[:2] != mac:
+        return None
+    return aes_ecb_decrypt(secret32[:16], ct)
 
 
 def aes_ctr(key, nonce, data):
@@ -579,19 +654,286 @@ def decode_lorawan(data):
     return out
 
 
-# US915 channel plan
-def lw_uplink_channels(subband):
-    base = (subband - 1) * 8
-    chans = [{"ch": base + k, "freq": round(902.3 + 0.2 * (base + k), 3), "bw": 125,
-              "sfs": [7, 8, 9, 10]} for k in range(8)]
-    m = subband - 1
-    chans.append({"ch": 64 + m, "freq": round(903.0 + 1.6 * m, 3), "bw": 500, "sfs": [8]})
+# ---- MeshCore ----------------------------------------------------------------
+MC_ROUTE = {0: "transport flood", 1: "flood", 2: "direct", 3: "transport direct"}
+MC_PTYPE = {
+    0: "request", 1: "response", 2: "text", 3: "ack", 4: "advert",
+    5: "group text", 6: "group data", 7: "anon request", 8: "path",
+    9: "trace", 10: "multipart", 11: "control", 15: "custom",
+}
+MC_NODE_TYPE = {0: "node", 1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
+
+
+def mc_channel_secret(psk16):
+    """16-byte PSK → (32-byte secret zero-padded, 1-byte channel hash)."""
+    return psk16 + b"\x00" * 16, hashlib.sha256(psk16).digest()[0]
+
+
+def mc_hashtag_psk(name):
+    tag = name if name.startswith("#") else "#" + name
+    return hashlib.sha256(tag.encode()).digest()[:16]
+
+
+MC_PUBLIC_SECRET, MC_PUBLIC_HASH = mc_channel_secret(MC_PUBLIC_PSK)
+# Public + a few common NL hashtag channels (anyone who knows the name can decode)
+MC_CHANNELS = [("Public", MC_PUBLIC_SECRET, MC_PUBLIC_HASH)]
+for _tag in ("nl", "bx", "eu", "amsterdam", "rotterdam", "utrecht", "denhaag",
+             "eindhoven", "groningen", "test"):
+    _psk = mc_hashtag_psk(_tag)
+    _sec, _h = mc_channel_secret(_psk)
+    MC_CHANNELS.append(("#" + _tag, _sec, _h))
+
+
+def parse_meshcore_frame(data):
+    """Parse MeshCore wire frame → (header_info, path_bytes, payload) or None."""
+    if not data:
+        return None
+    hdr = data[0]
+    route, ptype, pver = hdr & 0x03, (hdr >> 2) & 0x0F, (hdr >> 6) & 0x03
+    i = 1
+    tcode1 = tcode2 = None
+    if route in (0, 3):
+        if i + 4 > len(data):
+            return None
+        tcode1 = struct.unpack_from("<H", data, i)[0]
+        tcode2 = struct.unpack_from("<H", data, i + 2)[0]
+        i += 4
+    if i >= len(data):
+        return None
+    plen = data[i]
+    i += 1
+    hop_count, hash_size = plen & 0x3F, ((plen >> 6) & 0x03) + 1
+    path_n = hop_count * hash_size
+    if i + path_n > len(data):
+        return None
+    path = data[i:i + path_n]
+    i += path_n
+    info = {"route": route, "ptype": ptype, "pver": pver, "tcode1": tcode1, "tcode2": tcode2,
+            "hops": hop_count, "hash_size": hash_size, "path": path}
+    return info, data[i:]
+
+
+def _mc_parse_advert(payload, nodes):
+    if len(payload) < 100:
+        return None
+    pub = payload[:32]
+    ts = struct.unpack_from("<I", payload, 32)[0]
+    app = payload[100:132]
+    name, lat, lon, ntype = None, None, None, 0
+    if app:
+        flags = app[0]
+        ntype = flags & 0x0F
+        o = 1
+        if flags & 0x10 and o + 8 <= len(app):
+            lat = struct.unpack_from("<i", app, o)[0] / 1e6
+            lon = struct.unpack_from("<i", app, o + 4)[0] / 1e6
+            o += 8
+        if flags & 0x20 and o + 2 <= len(app):
+            o += 2
+        if flags & 0x40 and o + 2 <= len(app):
+            o += 2
+        if flags & 0x80 and o < len(app):
+            name = app[o:].decode("utf-8", "replace").rstrip("\x00")
+    node_hash = pub[0]
+    if name:
+        nodes[node_hash] = {"name": name, "pub": pub.hex(), "type": MC_NODE_TYPE.get(ntype, str(ntype))}
+    return {"pub": pub, "ts": ts, "name": name, "lat": lat, "lon": lon, "ntype": ntype,
+            "hash": node_hash}
+
+
+def _mc_parse_text_plain(plain):
+    """timestamp(4) + flags(1) + message… → dict or None."""
+    plain = plain.rstrip(b"\x00")
+    if len(plain) < 5:
+        return None
+    ts = struct.unpack_from("<I", plain, 0)[0]
+    flags = plain[4]
+    txt_type, attempt = flags >> 2, flags & 0x03
+    msg = plain[5:].decode("utf-8", "replace")
+    sender, text = None, msg
+    if txt_type == 0 and ": " in msg:
+        sender, text = msg.split(": ", 1)
+    elif txt_type == 2 and len(plain) >= 9:
+        text = plain[9:].decode("utf-8", "replace")
+    return {"ts": ts, "txt_type": txt_type, "attempt": attempt, "sender": sender, "text": text,
+            "raw": msg}
+
+
+def _mc_try_group(payload):
+    if len(payload) < 19:
+        return None
+    chash = payload[0]
+    for name, secret, h in MC_CHANNELS:
+        if h != chash:
+            continue
+        plain = mc_mac_then_decrypt(secret, payload[1:])
+        if plain is None:
+            continue
+        parsed = _mc_parse_text_plain(plain)
+        if parsed:
+            parsed["channel"] = name
+            return parsed
+    return {"channel_hash": chash, "encrypted": True}
+
+
+def decode_meshcore(data, nodes):
+    """Return a decoded-packet dict for a MeshCore frame, or None."""
+    parsed = parse_meshcore_frame(data)
+    if not parsed:
+        return None
+    info, payload = parsed
+    ptype = info["ptype"]
+    route_s = MC_ROUTE.get(info["route"], str(info["route"]))
+    type_s = MC_PTYPE.get(ptype, "type {}".format(ptype))
+    path_hex = info["path"].hex() if info["path"] else "-"
+    out = {"proto": "mcore", "fields": [
+        ("Route", route_s), ("Type", type_s), ("Payload version", str(info["pver"])),
+        ("Hops in path", str(info["hops"])), ("Path hash size", "{} byte{}".format(
+            info["hash_size"], "" if info["hash_size"] == 1 else "s")),
+        ("Path", path_hex if len(path_hex) <= 40 else path_hex[:40] + "…"),
+    ]}
+    if info["tcode1"] is not None:
+        out["fields"].append(("Transport codes", "{:04x} / {:04x}".format(info["tcode1"], info["tcode2"])))
+
+    def who(h):
+        n = nodes.get(h, {}).get("name")
+        return "{} ({})".format(n, "%02x" % h) if n else "%02x" % h
+
+    if ptype == 4:  # ADVERT
+        adv = _mc_parse_advert(payload, nodes)
+        if not adv:
+            out.update(kind="advert", summary="advert (truncated)", color="dim")
+            return out
+        ntype = MC_NODE_TYPE.get(adv["ntype"], "node")
+        out["fields"] += [("Node hash", "%02x" % adv["hash"]),
+                          ("Public key", adv["pub"].hex()[:16] + "…"),
+                          ("Advert time", datetime.utcfromtimestamp(adv["ts"]).strftime("%Y-%m-%d %H:%M")
+                           if adv["ts"] else "-"),
+                          ("Node type", ntype),
+                          ("Name", adv["name"] or "-")]
+        if adv["lat"] is not None:
+            out["pos"] = (adv["lat"], adv["lon"])
+            out["fields"].append(("Position", "{:.4f}, {:.4f}".format(adv["lat"], adv["lon"])))
+        label = adv["name"] or ("%02x" % adv["hash"])
+        out.update(kind="advert", summary="advert · {} ({})".format(label, ntype), color="cyan")
+        return out
+
+    if ptype == 5:  # GRP_TXT
+        g = _mc_try_group(payload)
+        if g and not g.get("encrypted"):
+            out["fields"] += [("Channel", g["channel"]),
+                              ("Sender", g.get("sender") or "-"),
+                              ("Message", g.get("text") or g.get("raw") or "-"),
+                              ("Sent", datetime.utcfromtimestamp(g["ts"]).strftime("%H:%M:%S")
+                               if g.get("ts") else "-")]
+            who_s = g.get("sender") or "?"
+            text = g.get("text") or g.get("raw") or ""
+            out.update(kind="group text", text=text,
+                       summary="{} · “{}”".format(who_s, text[:40]), color="green")
+            return out
+        ch = "0x%02x" % g["channel_hash"] if g else "?"
+        out["fields"].append(("Channel hash", ch + " (private / unknown)"))
+        out.update(kind="group text", summary="group text · channel {} (encrypted)".format(ch),
+                   color="dim")
+        return out
+
+    if ptype == 6:  # GRP_DATA
+        g = _mc_try_group(payload)
+        if g and not g.get("encrypted"):
+            out["fields"].append(("Channel", g.get("channel", "?")))
+            out.update(kind="group data", summary="group data · {}".format(g.get("channel")),
+                       color="text")
+            return out
+        out.update(kind="group data", summary="group data (encrypted)", color="dim")
+        return out
+
+    if ptype in (0, 1, 2, 8):  # REQ / RESP / TXT_MSG / PATH — ECDH encrypted
+        if len(payload) >= 4:
+            dest, src = payload[0], payload[1]
+            out["fields"] += [("To", who(dest)), ("From", who(src))]
+            out.update(kind=type_s,
+                       summary="{} → {} · {} (end-to-end encrypted)".format(
+                           who(src), who(dest), type_s), color="dim")
+            return out
+        out.update(kind=type_s, summary=type_s + " (encrypted)", color="dim")
+        return out
+
+    if ptype == 3:  # ACK
+        if len(payload) >= 4:
+            csum = struct.unpack_from("<I", payload, 0)[0]
+            out["fields"].append(("Checksum", "%08x" % csum))
+            out.update(kind="ack", summary="ack · {:08x}".format(csum), color="text")
+            return out
+
+    if ptype == 7 and len(payload) >= 35:  # ANON_REQ
+        dest = payload[0]
+        out["fields"] += [("To", who(dest)), ("Sender pubkey", payload[1:9].hex() + "…")]
+        out.update(kind="anon request", summary="anon request → {}".format(who(dest)), color="dim")
+        return out
+
+    if ptype == 11 and payload:  # CONTROL
+        sub = payload[0] >> 4
+        out["fields"].append(("Control sub-type", str(sub)))
+        out.update(kind="control", summary="control · sub-type {}".format(sub), color="text")
+        return out
+
+    out.update(kind=type_s, summary="{} · {} bytes".format(type_s, len(payload)), color="text")
+    return out
+
+
+def build_meshcore_advert(rng, name="nl-node", ntype=2, lat=52.37, lon=4.90):
+    """Synthetic advert for mock/preview (signature is not valid)."""
+    pub = bytes(rng.getrandbits(8) for _ in range(32))
+    ts = int(time.time()) - rng.randint(0, 3600)
+    app = bytearray([0x80 | 0x10 | (ntype & 0x0F)])
+    app += struct.pack("<ii", int(lat * 1e6), int(lon * 1e6))
+    app += name.encode()[:20]
+    # header: flood + ADVERT + v1
+    hdr = (0 << 6) | (4 << 2) | 1
+    return bytes([hdr, 0]) + pub + struct.pack("<I", ts) + bytes(64) + bytes(app)
+
+
+def build_meshcore_group_text(sender, text, ts=None, channel="Public"):
+    ts = ts or int(time.time())
+    body = "{}: {}".format(sender, text).encode()
+    plain = struct.pack("<I", ts) + bytes([0x00]) + body
+    if channel == "Public":
+        secret, chash = MC_PUBLIC_SECRET, MC_PUBLIC_HASH
+    else:
+        psk = mc_hashtag_psk(channel)
+        secret, chash = mc_channel_secret(psk)
+    ct = aes_ecb_encrypt(secret[:16], plain)
+    mac = hmac.new(secret, ct, hashlib.sha256).digest()[:2]
+    payload = bytes([chash]) + mac + ct
+    hdr = (0 << 6) | (5 << 2) | 1  # flood + GRP_TXT + v1
+    return bytes([hdr, 0]) + payload
+
+
+# EU868 channel plan (The Things Network / Helium default)
+# Core: 868.1 / 868.3 / 868.5. Extra: 867.1–867.9 (slightly below Cap rating).
+LW_EU868_CORE = [
+    {"ch": 0, "freq": 868.1, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 1, "freq": 868.3, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 2, "freq": 868.5, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+]
+LW_EU868_EXTRA = [
+    {"ch": 3, "freq": 867.1, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 4, "freq": 867.3, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 5, "freq": 867.5, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 6, "freq": 867.7, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+    {"ch": 7, "freq": 867.9, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]},
+]
+
+
+def lw_uplink_channels(all_channels=True):
+    return list(LW_EU868_CORE + (LW_EU868_EXTRA if all_channels else []))
+
+
+def lw_downlink_channels(all_channels=True):
+    # RX1 uses the same frequencies as uplinks (inverted IQ). RX2 is fixed.
+    chans = lw_uplink_channels(all_channels)
+    chans.append({"ch": 9, "freq": 869.525, "bw": 125, "sfs": [9]})  # RX2 (TTN default)
     return chans
-
-
-def lw_downlink_channels():
-    return [{"ch": k, "freq": round(923.3 + 0.6 * k, 3), "bw": 500, "sfs": [7, 8, 9, 10, 11, 12]}
-            for k in range(8)]
 
 
 # --------------------------------------------------------------------------
@@ -793,8 +1135,8 @@ class SX1262:
         self.cmd(0x9D, [0x01])                                   # SetDIO2AsRfSwitchCtrl
         self.cmd(0x80, [0x01])                                   # SetStandby(STDBY_XOSC)
         self.cmd(0x8A, [0x01])                                   # SetPacketType(LoRa)
-        self.set_frequency(915.0)
-        self.cmd(0x98, [0xE1, 0xE9])                             # CalibrateImage 902-928 MHz
+        self.set_frequency(868.1)
+        self.cmd(0x98, [0xD7, 0xDB])                             # CalibrateImage 863-870 MHz
         time.sleep(0.005)
         self.wait_busy(0.5)
         self.cmd(0x8F, [0x00, 0x00])                             # SetBufferBaseAddress
@@ -1120,7 +1462,7 @@ class Scanner:
         self.radio_factory = radio_factory
         self.gps = gps or NoGps()
         self.lock = threading.Lock()
-        self.mode = "sweep"            # sweep | find | lwan
+        self.mode = "sweep"            # sweep | find | mcore | lwan
         self.listen_mode = "find"      # what the Packets / Map pages listen with
         self.sweep = [None] * SWEEP_POINTS
         self.maxhold = [None] * SWEEP_POINTS
@@ -1135,14 +1477,18 @@ class Scanner:
         self.locked = False
         self.dwell = 15.0
         self.dwell_start = time.monotonic()
-        # LoRaWAN listening
-        self.lw_subband = 2
+        # MeshCore Netherlands preset
+        self.mc = {"preambles": 0, "headers": 0, "packets": 0, "bad": 0,
+                   "last_rssi": None, "last_t": None, "listen_s": 0.0, "last_summary": None}
+        self.mc_nodes = {}             # node_hash -> {name, pub, type}
+        # LoRaWAN listening (EU868)
+        self.lw_all_ch = True          # True = all 8 TTN channels; False = core 868.1/3/5
         self.lw_dir = "up"
         self.lw_lock_row = None        # index into lw_rows(), or None = hop all channels
         self.lw_sf = None              # None = all spreading factors
         self.lw_dwell = 2.0
         self.lw_pos = 0
-        self.lw_cells = {}             # (dir, subband, ch, sf) -> {"pkts", "pre", "last_rssi", "last_t"}
+        self.lw_cells = {}             # (dir, all_ch, ch, sf) -> {"pkts", "pre", "last_rssi", "last_t"}
         self.lw_cur = None
         self.packets = deque(maxlen=300)
         self.nodes = {}
@@ -1152,7 +1498,7 @@ class Scanner:
         self.thread = None
         self.stop_flag = False
         self.log_path = None
-        self.counts = {"mesh": 0, "lwan": 0, "other": 0}
+        self.counts = {"mesh": 0, "mcore": 0, "lwan": 0, "other": 0}
 
     # -- control --
     def start(self):
@@ -1166,7 +1512,7 @@ class Scanner:
 
     def set_mode(self, mode):
         with self.lock:
-            if mode in ("find", "lwan"):
+            if mode in ("find", "mcore", "lwan"):
                 self.listen_mode = mode
             if mode != self.mode:
                 self.mode = mode
@@ -1181,7 +1527,9 @@ class Scanner:
 
     # -- LoRaWAN plan --
     def lw_rows(self):
-        return lw_uplink_channels(self.lw_subband) if self.lw_dir == "up" else lw_downlink_channels()
+        if self.lw_dir == "up":
+            return lw_uplink_channels(self.lw_all_ch)
+        return lw_downlink_channels(self.lw_all_ch)
 
     def lw_combos(self):
         rows = self.lw_rows()
@@ -1196,7 +1544,7 @@ class Scanner:
         return combos
 
     def lw_cell(self, row, sf):
-        key = (self.lw_dir, self.lw_subband if self.lw_dir == "up" else 0, row["ch"], sf)
+        key = (self.lw_dir, self.lw_all_ch, row["ch"], sf)
         return self.lw_cells.setdefault(key, {"pkts": 0, "pre": 0, "last_rssi": None, "last_t": None})
 
     def lw_changed(self):
@@ -1244,13 +1592,22 @@ class Scanner:
                         radio.rx_continuous()
                         configured = ("find", self.current)
                     self._listen(radio)
+                elif mode == "mcore":
+                    if configured != "mcore" or reconf:
+                        radio.standby()
+                        radio.set_sync_word(MC_SYNC_WORD)
+                        radio.set_lora(MC_BW, MC_SF, MC_CR, preamble=MC_PREAMBLE)
+                        radio.set_frequency(MC_FREQ)
+                        radio.rx_continuous()
+                        configured = "mcore"
+                    self._listen_mcore(radio)
                 else:
                     with self.lock:
                         combos = self.lw_combos()
                         ri, sf = combos[self.lw_pos % len(combos)]
                         row = self.lw_rows()[ri]
                         up = self.lw_dir == "up"
-                    key = ("lwan", self.lw_dir, self.lw_subband, row["ch"], sf)
+                    key = ("lwan", self.lw_dir, self.lw_all_ch, row["ch"], sf)
                     if configured != key or reconf:
                         radio.standby()
                         radio.set_sync_word(LW_SYNC_WORD)
@@ -1331,6 +1688,39 @@ class Scanner:
                 self.dwell_start = time.monotonic()
                 self._reconfigure = True
 
+    def _listen_mcore(self, radio):
+        mc = self.mc
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.25 and not self.stop_flag:
+            flags = radio.irq()
+            if flags:
+                radio.clear_irq(flags)
+                now = time.time()
+                with self.lock:
+                    if flags & IRQ_PREAMBLE:
+                        mc["preambles"] += 1
+                        mc["last_t"] = now
+                    if flags & IRQ_HEADER_VALID:
+                        mc["headers"] += 1
+                if flags & IRQ_RX_DONE:
+                    data, rssi, snr = radio.read_packet()
+                    crc_bad = bool(flags & (IRQ_CRC_ERR | IRQ_HEADER_ERR))
+                    with self.lock:
+                        if crc_bad:
+                            mc["bad"] += 1
+                        else:
+                            mc["packets"] += 1
+                        mc["last_rssi"] = rssi
+                        mc["last_t"] = now
+                    self._record({"mode": "mcore", "label": "Netherlands", "freq": MC_FREQ,
+                                  "sf": MC_SF, "bw": MC_BW}, data, rssi, snr, crc_bad, now)
+                elif flags & (IRQ_CRC_ERR | IRQ_HEADER_ERR):
+                    with self.lock:
+                        mc["bad"] += 1
+            time.sleep(0.01)
+        with self.lock:
+            mc["listen_s"] += time.monotonic() - t0
+
     def _listen_lwan(self, radio, row, sf, ncombos):
         cell = self.lw_cell(row, sf)
         t0 = time.monotonic()
@@ -1373,7 +1763,15 @@ class Scanner:
         dec = None
         if not crc_bad:
             try:
-                dec = decode_mesh(data, self.nodes) if ctx["mode"] == "mesh" else decode_lorawan(data)
+                if ctx["mode"] == "mesh":
+                    dec = decode_mesh(data, self.nodes)
+                elif ctx["mode"] == "mcore":
+                    dec = decode_meshcore(data, self.mc_nodes)
+                    if dec and dec.get("summary"):
+                        with self.lock:
+                            self.mc["last_summary"] = dec["summary"]
+                else:
+                    dec = decode_lorawan(data)
             except Exception:
                 dec = None
         proto = dec["proto"] if dec else "other"
@@ -1461,7 +1859,7 @@ class SimRadio:
 
     def __init__(self, seed=1):
         self.rng = random.Random(seed)
-        self.freq = 915.0
+        self.freq = 868.1
         self.cfg = None
         self.sync = MESH_SYNC_WORD
 
@@ -1482,7 +1880,8 @@ class SimRadio:
 
     def rssi_inst(self):
         v = -118 + self.rng.gauss(0, 1.5)
-        for c, amp, w in ((913.125, 18, 0.15), (906.875, 9, 0.15), (904.3, 14, 0.1), (915.0, 6, 1.5)):
+        for c, amp, w in ((869.525, 18, 0.08), (MC_FREQ, 16, 0.05), (868.1, 14, 0.08),
+                          (868.3, 12, 0.08), (868.5, 10, 0.08), (867.5, 6, 0.1)):
             if abs(self.freq - c) < w and self.rng.random() < 0.6:
                 v = max(v, -118 + amp + self.rng.gauss(0, 2))
         return v
@@ -1491,8 +1890,10 @@ class SimRadio:
         if not self.cfg:
             return False
         if self.sync == MESH_SYNC_WORD:
-            return abs(self.freq - 906.875) < 0.01 or abs(self.freq - 913.125) < 0.01
-        return self.cfg[1] in (9, 10) and not self.cfg[3]
+            return abs(self.freq - 869.525) < 0.01
+        if self.sync == MC_SYNC_WORD:
+            return abs(self.freq - MC_FREQ) < 0.01
+        return self.cfg[1] in (7, 8, 9, 10) and not self.cfg[3]
 
     def irq(self):
         if self._active() and self.rng.random() < 0.08:
@@ -1508,8 +1909,11 @@ class SimRadio:
         rssi, snr = -104 + self.rng.gauss(0, 6), 2.5 + self.rng.gauss(0, 3)
         if self.sync == LW_SYNC_WORD:
             return sim_lorawan_frame(self.rng), rssi, snr
-        name = "LongFast" if abs(self.freq - 906.875) < 0.01 else "MediumFast"
-        return sim_mesh_frame(self.rng, name), rssi, snr
+        if self.sync == MC_SYNC_WORD:
+            if self.rng.random() < 0.5:
+                return build_meshcore_group_text("alice", "hallo vanuit NL"), rssi, snr
+            return build_meshcore_advert(self.rng), rssi, snr
+        return sim_mesh_frame(self.rng, "LongFast"), rssi, snr
 
     def sleep(self):
         pass
@@ -1608,7 +2012,7 @@ def ago(t):
 
 
 COLORS = {"green": GREEN, "cyan": CYAN, "dim": DIM, "text": TEXT}
-FILTERS = [("All", None), ("Meshtastic", "mesh"), ("LoRaWAN", "lwan")]
+FILTERS = [("All", None), ("Meshtastic", "mesh"), ("MeshCore", "mcore"), ("LoRaWAN", "lwan")]
 
 
 def filtered_packets(sc, flt):
@@ -1624,7 +2028,7 @@ def packet_line(e):
     dec = e["dec"]
     if dec:
         return dec["summary"], COLORS.get(dec.get("color"), TEXT)
-    what = "Meshtastic" if e["mode"] == "mesh" else "LoRaWAN"
+    what = {"mesh": "Meshtastic", "mcore": "MeshCore", "lwan": "LoRaWAN"}.get(e["mode"], "protocol")
     return "LoRa frame, not {} ({} bytes)".format(what, e["len"]), PURPLE
 
 
@@ -1666,7 +2070,7 @@ class Renderer:
         d.rectangle((0, 0, W, 18), fill=PANEL)
         d.text((6, 2), "LoRa Scan", font=self.f_title, fill=CYAN)
         for i in range(len(PAGES)):
-            cx = 84 + i * 7
+            cx = 84 + i * 6
             d.ellipse((cx, 7, cx + 4, 11), fill=CYAN if i == page else GRID)
         d.text((130, 4), PAGES[page], font=self.f_smb, fill=TEXT)
         if sc.status == "running":
@@ -1700,12 +2104,13 @@ class Renderer:
         return x0 + (x1 - x0) * (f - BAND_LO) / (BAND_HI - BAND_LO)
 
     def axis(self, d, x0, x1, y):
-        for f in (902, 906, 910, 914, 918, 922, 926):
+        for f in (863, 864, 865, 866, 867, 868, 869, 870):
             x = self.freq_x(f, x0, x1)
             d.line((x, y, x, y + 3), fill=DIM)
             self.tc(d, x, y + 3, str(f), self.f_xs, DIM)
-        xc = self.freq_x(CAP_MAX_MHZ, x0, x1)
-        d.line((xc, y - 2, x1, y - 2), fill=(90, 40, 40), width=2)
+        # Cap rated from 868 MHz: mark the below-spec part of the EU band
+        xc = self.freq_x(CAP_MIN_MHZ, x0, x1)
+        d.line((x0, y - 2, xc, y - 2), fill=(90, 40, 40), width=2)
 
     # -- pages --
     def page_spectrum(self, d, sc):
@@ -1719,6 +2124,8 @@ class Renderer:
         for p in sc.presets:
             x = self.freq_x(p["freq"], x0, x1)
             d.line((x, y0, x, y1), fill=(50, 40, 80))
+        xmc = self.freq_x(MC_FREQ, x0, x1)
+        d.line((xmc, y0, xmc, y1), fill=(80, 50, 30))
         with sc.lock:
             cur = list(sc.sweep)
             mh = list(sc.maxhold)
@@ -1745,7 +2152,7 @@ class Renderer:
             pk_f = BAND_LO + SWEEP_STEP / 2 + pk_i * SWEEP_STEP
             self.tr(d, 310, 24, "floor {:.0f}  peak {:.0f} @ {:.2f}".format(
                 floor, mh[pk_i], pk_f), self.f_xs, TEXT)
-        self.footer(d, "purple = Meshtastic presets   M clear max", "{} sweeps".format(sc.sweeps_done))
+        self.footer(d, "purple=Meshtastic  orange=MeshCore  M clear", "{} sweeps".format(sc.sweeps_done))
 
     def page_waterfall(self, d, sc):
         self.panel(d, (4, 22, 316, 152))
@@ -1767,8 +2174,10 @@ class Renderer:
         for p in sc.presets:
             x = self.freq_x(p["freq"], x0, x1)
             d.polygon([(x - 3, y1 + 1), (x + 3, y1 + 1), (x, y1 + 5)], fill=PURPLE)
+        xmc = self.freq_x(MC_FREQ, x0, x1)
+        d.polygon([(xmc - 3, y1 + 1), (xmc + 3, y1 + 1), (xmc, y1 + 5)], fill=ORANGE)
         self.axis(d, x0, x1, y1 + 7)
-        self.footer(d, "newest at top · ~1.5 s per row", "{} rows".format(len(rows)))
+        self.footer(d, "newest at top · ~1 s per row", "{} rows".format(len(rows)))
 
     def page_finder(self, d, sc, ui):
         self.panel(d, (4, 22, 316, 152))
@@ -1790,7 +2199,7 @@ class Renderer:
                 d.rectangle((6, y - 1, 314, y + 11), fill=SEL)
             if i == cur:
                 d.polygon([(8, y + 1), (8, y + 9), (13, y + 5)], fill=GREEN if not locked else YELLOW)
-            col = TEXT if p["freq"] <= CAP_MAX_MHZ else DIM
+            col = TEXT if p["freq"] >= CAP_MIN_MHZ else DIM
             d.text((16, y), p["name"], font=self.f_sm, fill=col)
             d.text((100, y), "{:.3f}".format(p["freq"]), font=self.f_sm, fill=col)
             act = p["preambles"]
@@ -1805,6 +2214,40 @@ class Renderer:
         self.footer(d, "▲▼ sel  Enter lock  +/- dwell {:.0f}s".format(sc.dwell), state,
                     YELLOW if locked else GREEN)
 
+    def page_meshcore(self, d, sc, ui):
+        self.panel(d, (4, 22, 316, 152))
+        with sc.lock:
+            mc = dict(sc.mc)
+            nodes = sorted(sc.mc_nodes.items(), key=lambda kv: kv[1].get("name") or "")
+            listening = sc.mode == "mcore"
+        d.text((10, 24), "Netherlands preset", font=self.f_smb, fill=ORANGE)
+        d.text((10, 38), "{:.3f} MHz · BW {:.1f} · SF{} · CR{} · sync 0x{:02X}".format(
+            MC_FREQ, MC_BW, MC_SF, MC_CR, MC_SYNC_WORD), font=self.f_xs, fill=DIM)
+        y = 54
+        for label, val, col in (
+            ("Preambles", str(mc["preambles"]), YELLOW if mc["preambles"] else DIM),
+            ("Packets", str(mc["packets"]), GREEN if mc["packets"] else DIM),
+            ("Bad CRC", str(mc["bad"]), ORANGE if mc["bad"] else DIM),
+            ("Last RSSI", "{:.0f} dBm".format(mc["last_rssi"]) if mc["last_rssi"] is not None else "-", TEXT),
+            ("Last heard", ago(mc["last_t"]) if mc["last_t"] else "-", TEXT),
+        ):
+            d.text((10, y), label, font=self.f_sm, fill=DIM)
+            d.text((90, y), val, font=self.f_sm, fill=col)
+            y += 12
+        if mc.get("last_summary"):
+            d.text((10, y + 2), self.fit(d, mc["last_summary"], self.f_sm, 300), font=self.f_sm, fill=GREEN)
+        d.text((200, 54), "Nodes", font=self.f_smb, fill=DIM)
+        ny = 66
+        if not nodes:
+            d.text((200, ny), "none yet", font=self.f_xs, fill=DIM)
+        for h, info in nodes[:6]:
+            line = "{} {}".format(info.get("name") or "%02x" % h, info.get("type") or "")
+            d.text((200, ny), self.fit(d, line, self.f_xs, 110), font=self.f_xs, fill=TEXT)
+            ny += 11
+        state = "listening" if listening else "idle"
+        self.footer(d, "adverts + Public / #hashtag channels", state,
+                    GREEN if listening else DIM)
+
     def page_lorawan(self, d, sc, ui):
         self.panel(d, (4, 22, 316, 152))
         with sc.lock:
@@ -1813,9 +2256,12 @@ class Renderer:
             cur = sc.lw_cur
             lock_row, sf_lock = sc.lw_lock_row, sc.lw_sf
             cells = {k: dict(v) for k, v in sc.lw_cells.items()}
-            sb = sc.lw_subband
-        sfs = [7, 8, 9, 10] if up else [7, 8, 9, 10, 11, 12]
-        title = "Sub-band {} · device uplinks".format(sb) if up else "Gateway downlinks (923–928 MHz)"
+            all_ch = sc.lw_all_ch
+        sfs = [7, 8, 9, 10, 11, 12]
+        if up:
+            title = "EU868 · {} uplinks".format("all 8" if all_ch else "core 3")
+        else:
+            title = "EU868 · RX1 + RX2 downlinks"
         d.text((10, 24), title, font=self.f_smb, fill=PURPLE)
         x0 = 112
         cw = (310 - x0) / len(sfs)
@@ -1828,16 +2274,16 @@ class Renderer:
         for i, r in enumerate(rows):
             if i == sel:
                 d.rectangle((6, y - 1, 314, y + 10), fill=SEL)
-            col = TEXT if r["freq"] <= CAP_MAX_MHZ else DIM
+            col = TEXT if r["freq"] >= CAP_MIN_MHZ else DIM
             mark = "▸" if lock_row == i else " "
-            d.text((8, y - 1), "{}ch{:<2} {:.1f}{}".format(mark, r["ch"], r["freq"],
-                                                          "" if r["bw"] == 125 else " 500k"),
+            label = "RX2" if r["ch"] == 9 else "ch{:<2}".format(r["ch"])
+            d.text((8, y - 1), "{}{} {:.1f}".format(mark, label, r["freq"]),
                    font=self.f_xs, fill=YELLOW if lock_row == i else col)
             for j, sf in enumerate(sfs):
                 cx0 = x0 + cw * j + 1
                 if sf not in r["sfs"]:
                     continue
-                key = (sc.lw_dir, sb if up else 0, r["ch"], sf)
+                key = (sc.lw_dir, all_ch, r["ch"], sf)
                 c = cells.get(key, {})
                 n = c.get("pkts", 0)
                 fill = level_color(c["last_rssi"]) if n and c.get("last_rssi") is not None else \
@@ -1847,19 +2293,20 @@ class Renderer:
                     d.rectangle((cx0 - 1, y - 1, cx0 + cw - 1, y + 10), outline=GREEN, width=1)
                 if n:
                     self.tc(d, cx0 + cw / 2 - 1, y - 1, str(n), self.f_xs, BG)
-            y += 11 if up else 12
+            y += 11
         total = sum(v["pkts"] for v in cells.values())
-        hint = "▲▼ Enter lock  S SF  B band  D up/dn" if up else "▲▼ Enter lock  S SF  D up/down"
+        hint = "▲▼ Enter lock  S SF  B core/all  D up/dn"
         self.footer(d, hint, "{} pkts".format(total), GREEN if total else DIM)
 
     def page_packets(self, d, sc, ui):
         self.panel(d, (4, 22, 316, 152))
         pk = filtered_packets(sc, ui["pk_filter"])
-        listening = "Finder (Meshtastic)" if sc.listen_mode == "find" else "LoRaWAN page"
+        listening = {"find": "Finder (Meshtastic)", "mcore": "MeshCore page",
+                     "lwan": "LoRaWAN page"}.get(sc.listen_mode, "radio")
         if not pk:
             self.tc(d, 160, 46, "No packets yet", self.f_med, DIM)
             self.tc(d, 160, 66, "Listening with the " + listening + " settings.", self.f_reg, DIM)
-            self.tc(d, 160, 82, "Meshtastic nodes can be quiet for minutes to hours;", self.f_sm, DIM)
+            self.tc(d, 160, 82, "Meshtastic can be quiet; MeshCore adverts are steadier;", self.f_sm, DIM)
             self.tc(d, 160, 95, "LoRaWAN sensors usually report every few minutes.", self.f_sm, DIM)
         ui["pk_sel"] = max(0, min(ui["pk_sel"], len(pk) - 1))
         sel = ui["pk_sel"]
@@ -1871,8 +2318,9 @@ class Renderer:
                 d.rounded_rectangle((6, y - 1, 314, y + 19), radius=3, fill=SEL)
             t = datetime.fromtimestamp(e["t"]).strftime("%H:%M:%S")
             d.text((10, y), t, font=self.f_xs, fill=DIM)
-            tag = "MESH" if e["mode"] == "mesh" else "LWAN"
-            d.text((54, y - 1), tag, font=self.f_smb, fill=CYAN if tag == "MESH" else PURPLE)
+            tag = {"mesh": "MESH", "mcore": "MCORE", "lwan": "LWAN"}.get(e["mode"], "LORA")
+            tag_col = {"MESH": CYAN, "MCORE": ORANGE, "LWAN": PURPLE}.get(tag, TEXT)
+            d.text((54, y - 1), tag, font=self.f_smb, fill=tag_col)
             d.text((88, y), e["label"], font=self.f_xs, fill=DIM)
             self.tr(d, 310, y - 1, "{:.0f} dBm  {:+.1f} dB".format(e["rssi"], e["snr"]), self.f_sm,
                     level_color(e["rssi"]))
@@ -1998,6 +2446,8 @@ class Renderer:
             self.page_waterfall(d, sc)
         elif page == P_FIND:
             self.page_finder(d, sc, ui)
+        elif page == P_MCORE:
+            self.page_meshcore(d, sc, ui)
         elif page == P_LWAN:
             self.page_lorawan(d, sc, ui)
         elif page == P_PKTS:
@@ -2141,6 +2591,8 @@ class App:
             self.sc.set_mode("sweep")
         elif self.page == P_FIND:
             self.sc.set_mode("find")
+        elif self.page == P_MCORE:
+            self.sc.set_mode("mcore")
         elif self.page == P_LWAN:
             self.sc.set_mode("lwan")
         else:
@@ -2213,22 +2665,23 @@ class App:
                     self.toast("Listening on ch{} only".format(sc.lw_rows()[sel]["ch"]), YELLOW)
                 sc.lw_changed()
             elif code == KEY_S:
-                opts = [None, 7, 8, 9, 10] if sc.lw_dir == "up" else [None, 7, 8, 9, 10, 11, 12]
+                opts = [None, 7, 8, 9, 10, 11, 12]
                 sc.lw_sf = opts[(opts.index(sc.lw_sf) + 1) % len(opts) if sc.lw_sf in opts else 0]
                 sc.lw_changed()
                 self.toast("All spreading factors" if sc.lw_sf is None else "SF{} only".format(sc.lw_sf))
-            elif code == KEY_B and sc.lw_dir == "up":
-                sc.lw_subband = sc.lw_subband % 8 + 1
+            elif code == KEY_B:
+                sc.lw_all_ch = not sc.lw_all_ch
                 sc.lw_lock_row = None
+                ui["lw_sel"] = 0
                 sc.lw_changed()
-                hint = " (TTN / Helium)" if sc.lw_subband == 2 else ""
-                self.toast("Sub-band {}{}".format(sc.lw_subband, hint))
+                self.toast("All 8 TTN / Helium channels" if sc.lw_all_ch
+                           else "Core channels 868.1 / 868.3 / 868.5")
             elif code == KEY_D:
                 sc.lw_dir = "down" if sc.lw_dir == "up" else "up"
                 sc.lw_lock_row, sc.lw_sf = None, None
                 ui["lw_sel"] = 0
                 sc.lw_changed()
-                self.toast("Gateway downlinks (above the Cap's rated 923 MHz)" if sc.lw_dir == "down"
+                self.toast("Gateway downlinks (RX1 + RX2 869.525)" if sc.lw_dir == "down"
                            else "Device uplinks", YELLOW if sc.lw_dir == "down" else CYAN, 3.0)
             elif code in (KEY_EQUAL, KEY_KPPLUS):
                 sc.lw_dwell = min(30.0, sc.lw_dwell * 2)
@@ -2289,9 +2742,9 @@ def preview(path, page, mock):
             sc.sweeps_done += 1
         sc.sweep_pos = 37
         sc.status = "running"
-        # a short drive with packets heard along it (Chicago, sample data)
+        # a short drive with packets heard along it (Amsterdam, sample data)
         track, rng = [], random.Random(3)
-        la, lo = 41.8806, -87.6742
+        la, lo = 52.3676, 4.9041
         for k in range(40):
             la += 0.0006 + rng.gauss(0, 0.0001)
             lo += 0.0009 * math.sin(k / 7) + rng.gauss(0, 0.0001)
@@ -2308,7 +2761,7 @@ def preview(path, page, mock):
                           "freq": lf["freq"], "sf": 11, "bw": 250}, fr, -112 + k * 4 + rng.gauss(0, 2),
                           rng.gauss(0, 4), False))
         for k in range(9):
-            row = lw_uplink_channels(2)[k % 8]
+            row = lw_uplink_channels(True)[k % 8]
             sf = [9, 10, 8, 7][k % 4]
             calls.append((now - 860 + k * 95, track[min(39, 4 + k * 4)][1:], {
                 "mode": "lwan", "label": "ch{} SF{}".format(row["ch"], sf), "freq": row["freq"], "sf": sf,
@@ -2316,12 +2769,27 @@ def preview(path, page, mock):
             if k != 5:
                 sc.lw_cell(row, sf)["pkts"] += 1 + k % 3
                 sc.lw_cell(row, sf)["last_rssi"] = -118 + k * 5
+        for k in range(5):
+            if k % 2 == 0:
+                fr = build_meshcore_advert(rng, name=["AMS-RPT", "UT-CHAT", "RTD-ROOM"][k // 2 % 3],
+                                           ntype=[2, 1, 3][k // 2 % 3])
+            else:
+                fr = build_meshcore_group_text(["jan", "lisa", "kees"][k // 2 % 3],
+                                              ["hallo mesh", "wie hoort dit?", "test vanaf fiets"][k // 2 % 3],
+                                              ts=int(now) - 500 + k * 40)
+            calls.append((now - 700 + k * 80, track[min(39, 8 + k * 5)][1:], {
+                "mode": "mcore", "label": "Netherlands", "freq": MC_FREQ, "sf": MC_SF, "bw": MC_BW},
+                fr, -110 + k * 3 + rng.gauss(0, 2), rng.gauss(1, 3), False))
+            sc.mc["packets"] += 1
+            sc.mc["last_rssi"] = -110 + k * 3
+            sc.mc["last_t"] = now - 40
+            sc.mc["preambles"] += 2
         for t, here, ctx, fr, rssi, snr, bad in sorted(calls, key=lambda c: c[0]):
             sc.gps.here = here
             sc._record(ctx, fr, rssi, snr, bad, t)
         sc.gps.here = (la, lo)
-        sc.lw_cur = (10, 9)
-        sc.mode = "lwan" if page == P_LWAN else sc.mode
+        sc.lw_cur = (0, 9)
+        sc.mode = "lwan" if page == P_LWAN else ("mcore" if page == P_MCORE else sc.mode)
         sc.log_path = None
     app.page = page
     app.ui["sel"] = 0

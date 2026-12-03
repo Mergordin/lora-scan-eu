@@ -1,12 +1,12 @@
 {
   "package_name": "pocket-lorascan",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "app_name": "LoRa Scanner",
   "bin_name": "pocket-lorascan",
-  "description": "Receive-only LoRa scanner and packet decoder (Meshtastic, LoRaWAN) with GPS coverage map (Cap LoRa-1262)",
+  "description": "Receive-only LoRa scanner and packet decoder (Meshtastic, MeshCore NL, LoRaWAN) with GPS coverage map (Cap LoRa-1262)",
   "store": {
-    "summary": "LoRa spectrum + Meshtastic & LoRaWAN packet decoder + GPS coverage map",
-    "description": "LoRa Scanner shows and decodes what is on the air in the US 902-928 MHz band using the Cap LoRa-1262. Spectrum with max-hold and a waterfall show activity across the band. The Meshtastic Finder listens on each preset's default frequency and decodes the public default channel: text messages, node names, telemetry, positions and traceroutes (private channels stay encrypted). The LoRaWAN page hops the US915 channels of any sub-band (or the gateway downlink channels) and decodes frame headers: device address, network (The Things Network, Helium...), frame counter, port, and join requests with the device's EUI. Every packet is listed with full details and a hex dump, logged to ~/LoRaScan/packets.csv, and - with the Cap's GPS - plotted on a coverage map you can export as a Google Earth KML file. Receive only: it never transmits. Requires the Cap LoRa-1262.",
+    "summary": "EU 868 LoRa spectrum + Meshtastic, MeshCore NL & LoRaWAN decoder + GPS map",
+    "description": "LoRa Scanner shows and decodes what is on the air in the EU 863-870 MHz band using the Cap LoRa-1262. Spectrum with max-hold and a waterfall show activity across the band. The Meshtastic Finder listens on each EU_868 preset frequency and decodes the public default channel. The MeshCore page listens on the Netherlands preset (869.618 MHz) and decodes node adverts plus Public and hashtag group messages (private DMs stay encrypted). The LoRaWAN page hops the EU868 channels used by The Things Network and Helium (or RX1/RX2 gateway downlinks) and decodes frame headers: device address, network, frame counter, port, and join requests with the device's EUI. Every packet is listed with full details and a hex dump, logged to ~/LoRaScan/packets.csv, and - with the Cap's GPS - plotted on a coverage map you can export as a Google Earth KML file. Receive only: it never transmits. Requires the Cap LoRa-1262.",
     "categories": [
       "Radio & Comms",
       "Hardware & IoT"
@@ -17,7 +17,8 @@
       "screenshots/page3.png",
       "screenshots/page4.png",
       "screenshots/page5.png",
-      "screenshots/page6.png"
+      "screenshots/page6.png",
+      "screenshots/page7.png"
     ],
     "icon": "packaging/store_icon.png",
     "license": "MIT",
