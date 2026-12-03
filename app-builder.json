@@ -22,10 +22,10 @@
     ],
     "icon": "packaging/store_icon.png",
     "license": "MIT",
-    "source_repo": "https://github.com/duanesweazy1/pocket-lorascan",
+    "source_repo": "https://github.com/Mergordin/lora-scan-eu",
     "author": {
-      "github": "duanesweazy1",
-      "display_name": "Duane Sweazy"
+      "github": "Mergordin",
+      "display_name": "Mergordin"
     },
     "share_code": "LSCN",
     "permissions": {
